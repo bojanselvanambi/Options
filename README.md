@@ -13,6 +13,7 @@ This is a research scaffold, not an order-entry system or a recommendation to tr
 
 | Notebook | Purpose | Open in Colab |
 | --- | --- | --- |
+| **`options_volatility_all_in_one.ipynb`** | **Single self-contained file** (embeds `quant.py`, `kotak_adapter.py`, `notifications.py`, built-in unit tests, synthetic demo + live Kotak + CSV modes — no `git clone` needed) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bojanselvanambi/Options/blob/main/options_volatility_all_in_one.ipynb) |
 | `03_synthetic_demo.ipynb` | Preview all VRP, HAR-RV, skew, term-spread, IV smile charts + Black-Scholes check + `pytest` using synthetic data (no keys required) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bojanselvanambi/Options/blob/main/03_synthetic_demo.ipynb) |
 | `00_kotak_ingest.ipynb` | Fetch 5-min candles and live option-chain snapshots from Kotak Neo and append CSVs | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bojanselvanambi/Options/blob/main/00_kotak_ingest.ipynb) |
 | `01_vrp_har_rv.ipynb` | Daily VRP + HAR-RV monitor with optional upper-quartile alerts | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bojanselvanambi/Options/blob/main/01_vrp_har_rv.ipynb) |
