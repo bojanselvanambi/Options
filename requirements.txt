@@ -6,3 +6,7 @@ requests>=2.31
 scipy>=1.11
 kotakneoapi
 pytest>=8.0
+notebook>=7.0
+ipykernel>=6.29
+nbformat>=4.2
+python-dotenv>=1.0
