@@ -10,13 +10,15 @@ This is a research scaffold, not an order-entry system or a recommendation to tr
 
 ## Import into Deepnote
 
-1. Import this folder as a Deepnote project, or upload all project files together so the notebooks can import the shared modules.
-2. Install `requirements.txt` in the project environment.
-3. Configure Kotak Neo's official `kotakneoapi` SDK credentials and instrument tokens as Deepnote environment variables/secrets; do not put credentials in notebook cells or CSVs.
-4. Run `00_kotak_ingest.ipynb` to fetch candles and a chain snapshot. It appends data to `data/`; intraday bars should be collected incrementally because the Kotak historical intraday endpoint has a limited lookback.
-5. Run `01_vrp_har_rv.ipynb` and `02_iv_skew_spread.ipynb`.
-6. To publish the dashboard, configure a Deepnote App to run `app.py` with the project environment.
-7. Configure scheduled ingestion every 15–60 minutes during market sessions, and run the daily VRP notebook after the close. A schedule cannot make static CSVs current.
+1. In Deepnote, create a project and add GitHub repository `bojanselvanambi/Options` on branch `main`.
+2. If prompted, install/authorize Deepnote's GitHub App with access limited to this repository.
+3. Enable Deepnote Git sync for the connected repository. Deepnote's documentation lists repository import/Git sync as available on Team and Enterprise plans.
+4. Install `requirements.txt` in the project environment.
+5. Configure Kotak Neo's official `kotakneoapi` SDK credentials and instrument tokens as Deepnote environment variables/secrets; do not put credentials in notebook cells or CSVs.
+6. Run `00_kotak_ingest.ipynb` to fetch candles and a chain snapshot. It appends data to `data/`; intraday bars should be collected incrementally because the Kotak historical intraday endpoint has a limited lookback.
+7. Run `01_vrp_har_rv.ipynb` and `02_iv_skew_spread.ipynb`.
+8. To publish the dashboard, configure a Deepnote App to run `app.py` with the project environment.
+9. Configure scheduled ingestion every 15–60 minutes during market sessions, and run the daily VRP notebook after the close. A schedule cannot make static CSVs current.
 
 ## Input data contract
 
