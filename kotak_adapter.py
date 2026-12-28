@@ -23,7 +23,12 @@ def _redact_keys(message: str) -> str:
     )
 
 
-def _check_response(response: dict[str, Any], operation: str) -> None:
+def _check_response(response: dict[str, Any] | list[Any], operation: str) -> None:
+    if isinstance(response, list):
+        for item in response:
+            if isinstance(item, dict):
+                _check_response(item, operation)
+        return
     if not isinstance(response, dict):
         raise TypeError(f"Kotak {operation} returned a non-dictionary response.")
     if str(response.get("status", "")).upper() == "ERROR":
@@ -53,8 +58,14 @@ def _find_ltp(node: Any, instrument_token: str) -> float:
 
     def visit(item: Any) -> None:
         if isinstance(item, dict):
-            token = item.get("instrument_token", item.get("instrumentToken"))
-            if (token is None or str(token) == instrument_token) and "ltp" in item:
+            token = (
+                item.get("instrument_token")
+                if item.get("instrument_token") is not None
+                else item.get("instrumentToken")
+                if item.get("instrumentToken") is not None
+                else item.get("exchange_token")
+            )
+            if (token is None or str(token).strip() == instrument_token.strip()) and "ltp" in item:
                 value = _number(item["ltp"])
                 if np.isfinite(value) and value > 0:
                     matches.append(value)

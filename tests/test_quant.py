@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from quant import calculate_skew_spread, calculate_vrp, har_forecast, prepare_ohlcv
-from kotak_adapter import _bs_price, _implied_vol_and_delta
+from kotak_adapter import _bs_price, _implied_vol_and_delta, kotak_spot
 
 
 def _sample_options(timestamps: pd.DatetimeIndex) -> pd.DataFrame:
@@ -93,3 +93,18 @@ def test_kotak_iv_solver_recovers_theoretical_volatility(option_type):
     )
     assert actual_iv == pytest.approx(volatility, abs=1e-6)
     assert -1 <= delta <= 1
+
+
+def test_kotak_spot_accepts_list_response_with_exchange_token():
+    class StubClient:
+        def quotes(self, instrument_tokens, quote_type="all"):
+            return [
+                {
+                    "exchange_token": "Nifty 50",
+                    "display_symbol": "Nifty 50",
+                    "exchange": "nse_cm",
+                    "ltp": "25351.2000",
+                }
+            ]
+
+    assert kotak_spot(StubClient(), "Nifty 50") == pytest.approx(25351.20)
