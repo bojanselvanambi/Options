@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,13 +15,24 @@ from scipy.special import ndtr
 IST = ZoneInfo("Asia/Kolkata")
 
 
+def _redact_keys(message: str) -> str:
+    return re.sub(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        "<redacted>",
+        message,
+    )
+
+
 def _check_response(response: dict[str, Any], operation: str) -> None:
     if not isinstance(response, dict):
         raise TypeError(f"Kotak {operation} returned a non-dictionary response.")
     if str(response.get("status", "")).upper() == "ERROR":
         fault = response.get("fault", {})
         message = fault.get("message", "Unknown Kotak API error") if isinstance(fault, dict) else str(fault)
-        raise RuntimeError(f"Kotak {operation} failed: {message}")
+        raise RuntimeError(f"Kotak {operation} failed: {_redact_keys(str(message))}")
+    if response.get("error") is True:
+        message = str(response.get("message", "Unknown Kotak API error")).strip()
+        raise RuntimeError(f"Kotak {operation} failed: {_redact_keys(message)}")
 
 
 def _number(value: Any) -> float:
@@ -158,12 +170,15 @@ def fetch_kotak_chain_snapshot(
     count: int = 40,
     risk_free_rate: float = 0.06,
     dividend_yield: float = 0.0,
+    spot_fallback: float | None = None,
 ) -> pd.DataFrame:
     """Fetch Kotak option-chain snapshots and estimate IV/delta from LTP.
 
     Kotak's option-chain payload supplies LTP/OI/volume but not IV/Greeks.
     The returned IV and delta are Black-Scholes estimates from LTP and the
     supplied underlying quote; bid/ask midpoint pricing is not used here.
+    If the quotes endpoint fails (for example, HTTP 424 on script-details/1.0)
+    and ``spot_fallback`` is provided, the fallback close price is used instead.
     """
     if count <= 0 or count % 10:
         raise ValueError("count must be a positive multiple of 10.")
@@ -171,7 +186,19 @@ def fetch_kotak_chain_snapshot(
     if captured_at.tzinfo is None:
         captured_at = captured_at.replace(tzinfo=IST)
     captured_at = captured_at.astimezone(IST)
-    spot = kotak_spot(client, spot_token, spot_exchange_segment)
+    spot_source = "quotes"
+    try:
+        spot = kotak_spot(client, spot_token, spot_exchange_segment)
+    except (RuntimeError, ValueError, TypeError) as quote_error:
+        if spot_fallback is not None and np.isfinite(spot_fallback) and spot_fallback > 0:
+            print(
+                f"Warning: Kotak quotes failed ({quote_error}); "
+                f"falling back to latest candle close ({float(spot_fallback):,.2f})."
+            )
+            spot = float(spot_fallback)
+            spot_source = "bar_close_fallback"
+        else:
+            raise
 
     expiries_response = client.expiries(
         exchange=exchange, underlying=underlying, instrument_type="option"
@@ -241,6 +268,7 @@ def fetch_kotak_chain_snapshot(
                         "option_type": "CE" if option_type == "call" else "PE",
                         "strike": strike,
                         "spot": spot,
+                        "spot_source": spot_source,
                         "iv": iv,
                         "delta": delta,
                         "option_price": ltp,
