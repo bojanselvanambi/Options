@@ -208,9 +208,14 @@ def fetch_kotak_chain_snapshot(
     expiries_response = client.expiries(
         exchange=exchange, underlying=underlying, instrument_type="option"
     )
-    _check_response(expiries_response, "expiries")
-    expiry_data = expiries_response.get("data", expiries_response)
-    expiry_dates = expiry_data.get("expiries") if isinstance(expiry_data, dict) else None
+    if isinstance(expiries_response, list):
+        expiry_dates = expiries_response
+    else:
+        _check_response(expiries_response, "expiries")
+        expiry_data = expiries_response.get("data")
+        if not isinstance(expiry_data, dict):
+            expiry_data = expiries_response
+        expiry_dates = expiry_data.get("expiries") if isinstance(expiry_data, dict) else None
     if not isinstance(expiry_dates, list) or not expiry_dates:
         raise ValueError("Kotak expiries response did not contain an expiry list.")
 
@@ -238,7 +243,9 @@ def fetch_kotak_chain_snapshot(
             count=count,
         )
         _check_response(response, "option_chain")
-        chain = response.get("data", {})
+        # Live kotakneoapi 3.0.x returns call/put at top level; docs show a "data" wrapper.
+        nested_data = response.get("data")
+        chain = nested_data if isinstance(nested_data, dict) else response
         if not isinstance(chain, dict):
             raise ValueError(f"Kotak option_chain response for {expiry} has no data object.")
         expiry_date = datetime.strptime(expiry, "%Y-%m-%d").date()
@@ -250,9 +257,15 @@ def fetch_kotak_chain_snapshot(
             if not isinstance(contracts, list):
                 raise ValueError(f"Kotak {side} chain for {expiry} is not a list.")
             for contract in contracts:
-                instrument = contract.get("instrument", {})
-                quote = contract.get("quote", {})
-                strike = _number(instrument.get("strikePrice"))
+                # Live kotakneoapi 3.0.x uses inst/strkPrc; docs show instrument/strikePrice.
+                instrument = contract.get("instrument") or contract.get("inst") or {}
+                quote = contract.get("quote") or {}
+                raw_strike = (
+                    instrument.get("strikePrice")
+                    if instrument.get("strikePrice") is not None
+                    else instrument.get("strkPrc")
+                )
+                strike = _number(raw_strike)
                 ltp = _number(quote.get("ltp"))
                 if not np.isfinite(strike) or not np.isfinite(ltp) or ltp <= 0:
                     continue
@@ -264,6 +277,14 @@ def fetch_kotak_chain_snapshot(
                     risk_free_rate,
                     dividend_yield,
                     option_type,
+                )
+                oi_node = contract.get("openInterest")
+                if oi_node is None:
+                    oi_node = contract.get("oi")
+                oi_value = (
+                    _number(oi_node.get("current"))
+                    if isinstance(oi_node, dict)
+                    else _number(oi_node)
                 )
                 rows.append(
                     {
@@ -278,10 +299,8 @@ def fetch_kotak_chain_snapshot(
                         "delta": delta,
                         "option_price": ltp,
                         "price_source": "ltp",
-                        "volume": _number(quote.get("volume")),
-                        "open_interest": _number(
-                            contract.get("openInterest", {}).get("current")
-                        ),
+                        "volume": _number(quote.get("volume", quote.get("vol"))),
+                        "open_interest": oi_value,
                         "symbol": instrument.get("symbol"),
                     }
                 )
