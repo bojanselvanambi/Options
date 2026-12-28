@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 import re
+import time as _time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,65 @@ from scipy.special import ndtr
 
 
 IST = ZoneInfo("Asia/Kolkata")
+NSE_SESSION_OPEN = time(9, 15)
+NSE_SESSION_CLOSE = time(15, 30)
+INTERVAL_MAX_DAYS: dict[str, int] = {
+    "1min": 30,
+    "3min": 30,
+    "5min": 30,
+    "10min": 60,
+    "15min": 60,
+    "30min": 90,
+    "60min": 90,
+    "D": 180,
+    "W": 180,
+}
+QUOTE_TIME_KEYS = (
+    "lstup_time",
+    "lastTradeTime",
+    "lastUpdateTime",
+    "ltt",
+    "lut",
+    "updateTime",
+    "quoteTime",
+)
+
+
+def is_nse_regular_session(ts: datetime) -> bool:
+    """Return True when ``ts`` falls within NSE Mon-Fri 09:15-15:30 IST."""
+    ist_ts = ts.replace(tzinfo=IST) if ts.tzinfo is None else ts.astimezone(IST)
+    return ist_ts.weekday() < 5 and NSE_SESSION_OPEN <= ist_ts.time() <= NSE_SESSION_CLOSE
+
+
+def _parse_ist_timestamp(raw: Any) -> datetime | None:
+    """Parse an epoch or string quote timestamp into IST; return None if absent/invalid."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=IST) if raw.tzinfo is None else raw.astimezone(IST)
+    num = _number(raw)
+    if np.isfinite(num) and num > 0:
+        # Epoch milliseconds vs epoch seconds.
+        seconds = num / 1000.0 if num >= 1e12 else num
+        if 9e8 <= seconds <= 4.1e9:
+            return datetime.fromtimestamp(seconds, tz=IST)
+    text = str(raw).strip()
+    if not text:
+        return None
+    parsed = pd.to_datetime(text, errors="coerce")
+    if pd.isna(parsed):
+        return None
+    dt = parsed.to_pydatetime()
+    return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+
+
+def _extract_quote_time(item: dict[str, Any]) -> datetime | None:
+    for key in QUOTE_TIME_KEYS:
+        if key in item:
+            ts = _parse_ist_timestamp(item.get(key))
+            if ts is not None:
+                return ts
+    return None
 
 
 def _redact_keys(message: str) -> str:
@@ -53,8 +113,8 @@ def _number(value: Any) -> float:
     return result if np.isfinite(result) else np.nan
 
 
-def _find_ltp(node: Any, instrument_token: str) -> float:
-    matches: list[float] = []
+def _find_spot_quote(node: Any, instrument_token: str) -> tuple[float, datetime | None]:
+    matches: list[tuple[float, datetime | None]] = []
 
     def visit(item: Any) -> None:
         if isinstance(item, dict):
@@ -68,7 +128,7 @@ def _find_ltp(node: Any, instrument_token: str) -> float:
             if (token is None or str(token).strip() == instrument_token.strip()) and "ltp" in item:
                 value = _number(item["ltp"])
                 if np.isfinite(value) and value > 0:
-                    matches.append(value)
+                    matches.append((value, _extract_quote_time(item)))
             for value in item.values():
                 visit(value)
         elif isinstance(item, list):
@@ -83,10 +143,14 @@ def _find_ltp(node: Any, instrument_token: str) -> float:
     return matches[0]
 
 
-def kotak_spot(
+def _find_ltp(node: Any, instrument_token: str) -> float:
+    return _find_spot_quote(node, instrument_token)[0]
+
+
+def kotak_spot_with_time(
     client: Any, instrument_token: str, exchange_segment: str = "nse_cm"
-) -> float:
-    """Read one underlying/index LTP using the Kotak Neo quotes API."""
+) -> tuple[float, datetime | None]:
+    """Read one underlying/index LTP and its quote timestamp (if supplied)."""
     response = client.quotes(
         instrument_tokens=[
             {
@@ -97,7 +161,14 @@ def kotak_spot(
         quote_type="all",
     )
     _check_response(response, "quotes")
-    return _find_ltp(response, str(instrument_token))
+    return _find_spot_quote(response, str(instrument_token))
+
+
+def kotak_spot(
+    client: Any, instrument_token: str, exchange_segment: str = "nse_cm"
+) -> float:
+    """Read one underlying/index LTP using the Kotak Neo quotes API."""
+    return kotak_spot_with_time(client, instrument_token, exchange_segment)[0]
 
 
 def _bs_price(
@@ -199,7 +270,13 @@ def fetch_kotak_chain_snapshot(
     if captured_at.tzinfo is None:
         captured_at = captured_at.replace(tzinfo=IST)
     captured_at = captured_at.astimezone(IST)
-    spot = kotak_spot(client, spot_token, spot_exchange_segment)
+    regular_session = is_nse_regular_session(captured_at)
+    spot, spot_quote_time = kotak_spot_with_time(client, spot_token, spot_exchange_segment)
+    spot_quote_age = (
+        (captured_at - spot_quote_time).total_seconds()
+        if spot_quote_time is not None
+        else np.nan
+    )
 
     expiries_response = client.expiries(
         exchange=exchange, underlying=underlying, instrument_type="option"
@@ -282,9 +359,23 @@ def fetch_kotak_chain_snapshot(
                     if isinstance(oi_node, dict)
                     else _number(oi_node)
                 )
+                option_quote_time = _extract_quote_time(quote)
+                if option_quote_time is None:
+                    option_quote_time = _extract_quote_time(contract)
+                option_quote_age = (
+                    (captured_at - option_quote_time).total_seconds()
+                    if option_quote_time is not None
+                    else np.nan
+                )
                 rows.append(
                     {
                         "timestamp": captured_at,
+                        "fetched_at": captured_at,
+                        "is_regular_session": regular_session,
+                        "spot_quote_time": spot_quote_time,
+                        "spot_quote_age_seconds": spot_quote_age,
+                        "option_quote_time": option_quote_time,
+                        "option_quote_age_seconds": option_quote_age,
                         "expiry": expiry,
                         "dte_days": dte,
                         "option_type": "CE" if option_type == "call" else "PE",
@@ -375,8 +466,267 @@ def append_csv(
         raise ValueError(
             f"Cannot persist data without key columns: {', '.join(missing)}."
         )
-    combined["timestamp"] = pd.to_datetime(combined["timestamp"], errors="coerce")
+    combined["timestamp"] = pd.to_datetime(combined["timestamp"], errors="coerce", format="mixed")
     combined = combined.dropna(subset=list(keys)).sort_values(list(keys))
     combined = combined.drop_duplicates(list(keys), keep="last")
     combined.to_csv(destination, index=False)
     return combined
+
+
+def backfill_kotak_bars(
+    client: Any,
+    neosymbol: str,
+    days: int = 90,
+    interval: str = "5min",
+    end_date: date | None = None,
+    max_empty_chunks: int = 2,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Backfill historical candles backward in Kotak-sized chunks.
+
+    Returns ``(candles_df, chunk_report_df)``. Stops after ``max_empty_chunks``
+    consecutive empty chunks so unsupported lookback ranges report cleanly.
+    """
+    if days <= 0:
+        raise ValueError("days must be positive.")
+    max_chunk = INTERVAL_MAX_DAYS.get(interval, 30)
+    final_date = end_date or datetime.now(IST).date()
+    earliest_date = final_date - timedelta(days=days)
+    frames: list[pd.DataFrame] = []
+    report_rows: list[dict[str, Any]] = []
+    cursor_end = final_date
+    consecutive_empty = 0
+
+    while cursor_end >= earliest_date:
+        cursor_start = max(earliest_date, cursor_end - timedelta(days=max_chunk - 1))
+        try:
+            chunk = fetch_kotak_bars(
+                client,
+                neosymbol=neosymbol,
+                from_date=cursor_start.isoformat(),
+                to_date=cursor_end.isoformat(),
+                interval=interval,
+            )
+            frames.append(chunk)
+            report_rows.append(
+                {
+                    "from_date": cursor_start.isoformat(),
+                    "to_date": cursor_end.isoformat(),
+                    "status": "ok",
+                    "rows": len(chunk),
+                }
+            )
+            consecutive_empty = 0
+        except ValueError as err:
+            report_rows.append(
+                {
+                    "from_date": cursor_start.isoformat(),
+                    "to_date": cursor_end.isoformat(),
+                    "status": "empty",
+                    "rows": 0,
+                    "detail": str(err),
+                }
+            )
+            consecutive_empty += 1
+            if consecutive_empty >= max_empty_chunks:
+                break
+        cursor_end = cursor_start - timedelta(days=1)
+
+    report = pd.DataFrame(report_rows)
+    if not frames:
+        raise ValueError(
+            f"Kotak returned no {interval} candles across {earliest_date}..{final_date}."
+        )
+    combined = pd.concat(frames, ignore_index=True)
+    combined["timestamp"] = pd.to_datetime(combined["timestamp"], errors="coerce", format="mixed")
+    combined = combined.dropna(subset=["timestamp", "close"]).sort_values("timestamp")
+    combined = combined.drop_duplicates("timestamp", keep="last")
+    return combined, report
+
+
+def capture_chain_loop(
+    client: Any,
+    underlying: str,
+    spot_token: str,
+    out_path: str | Path,
+    interval_minutes: int = 5,
+    max_captures: int = 1,
+    only_regular_session: bool = True,
+    sleep_fn: Any = _time.sleep,
+    now_fn: Any = None,
+    **snapshot_kwargs: Any,
+) -> tuple[pd.DataFrame | None, list[dict[str, Any]]]:
+    """Capture option-chain snapshots every ``interval_minutes`` during NSE hours."""
+    if interval_minutes <= 0 or max_captures <= 0:
+        raise ValueError("interval_minutes and max_captures must be positive.")
+    clock = now_fn or (lambda: datetime.now(IST))
+    log: list[dict[str, Any]] = []
+    saved: pd.DataFrame | None = None
+    destination = Path(out_path)
+
+    for attempt in range(max_captures):
+        now_ts = clock()
+        if now_ts.tzinfo is None:
+            now_ts = now_ts.replace(tzinfo=IST)
+        now_ts = now_ts.astimezone(IST)
+        if only_regular_session and not is_nse_regular_session(now_ts):
+            log.append(
+                {
+                    "fetched_at": now_ts,
+                    "status": "skipped_outside_regular_session",
+                    "rows": 0,
+                }
+            )
+            if max_captures == 1:
+                break
+        else:
+            snap = fetch_kotak_chain_snapshot(
+                client,
+                underlying=underlying,
+                spot_token=spot_token,
+                timestamp=now_ts,
+                **snapshot_kwargs,
+            )
+            saved = append_csv(
+                destination,
+                snap,
+                key=("timestamp", "expiry", "option_type", "strike"),
+            )
+            log.append(
+                {
+                    "fetched_at": now_ts,
+                    "status": "captured",
+                    "rows": len(snap),
+                }
+            )
+        if attempt + 1 < max_captures:
+            sleep_fn(interval_minutes * 60)
+
+    if saved is None and destination.exists():
+        saved = pd.read_csv(destination)
+    return saved, log
+
+
+def _coerce_series_ist(series: pd.Series) -> pd.Series:
+    parsed = pd.to_datetime(series, errors="coerce", format="mixed")
+    if pd.api.types.is_datetime64_any_dtype(parsed):
+        if getattr(parsed.dt, "tz", None) is None:
+            return parsed.dt.tz_localize(IST)
+        return parsed.dt.tz_convert(IST)
+    converted = series.map(_parse_ist_timestamp)
+    return pd.to_datetime(converted, errors="coerce", utc=True).dt.tz_convert(IST)
+
+
+def _expected_session_slots(session_day: date, interval_minutes: int) -> pd.DatetimeIndex:
+    start = datetime.combine(session_day, NSE_SESSION_OPEN, tzinfo=IST)
+    # Last bar/capture slot of NSE regular session starts 1 interval before 15:30 IST.
+    end = datetime.combine(session_day, NSE_SESSION_CLOSE, tzinfo=IST) - timedelta(
+        minutes=interval_minutes
+    )
+    return pd.date_range(start, end, freq=f"{interval_minutes}min")
+
+
+def audit_data_quality(
+    ohlcv: pd.DataFrame | None,
+    option_chain: pd.DataFrame | None,
+    bar_interval_minutes: int = 5,
+    capture_interval_minutes: int = 5,
+    stale_threshold_seconds: int = 300,
+) -> dict[str, Any]:
+    """Audit missing bars, missing chain captures, off-hours snapshots, and stale quotes."""
+    session_rows: list[dict[str, Any]] = []
+    snapshot_rows: list[dict[str, Any]] = []
+    bar_dates: set[date] = set()
+    chain_dates: set[date] = set()
+    off_hours_bars = 0
+    off_hours_snapshots = 0
+
+    bars_by_day: dict[date, set[pd.Timestamp]] = {}
+    if ohlcv is not None and not ohlcv.empty and "timestamp" in ohlcv.columns:
+        bar_ts = _coerce_series_ist(ohlcv["timestamp"]).dropna()
+        for ts in bar_ts:
+            dt = ts.to_pydatetime()
+            if is_nse_regular_session(dt):
+                day = dt.date()
+                bar_dates.add(day)
+                slot = ts.floor(f"{bar_interval_minutes}min")
+                bars_by_day.setdefault(day, set()).add(slot)
+            else:
+                off_hours_bars += 1
+
+    chains_by_day: dict[date, set[pd.Timestamp]] = {}
+    if option_chain is not None and not option_chain.empty and "timestamp" in option_chain.columns:
+        work = option_chain.copy()
+        ts_col = "fetched_at" if "fetched_at" in work.columns else "timestamp"
+        work["_fetch_ts"] = _coerce_series_ist(work[ts_col])
+        work = work.dropna(subset=["_fetch_ts"])
+        for fetch_ts, group in work.groupby("_fetch_ts", sort=True):
+            dt = fetch_ts.to_pydatetime()
+            regular = is_nse_regular_session(dt)
+            if regular:
+                chain_dates.add(dt.date())
+                slot = fetch_ts.floor(f"{capture_interval_minutes}min")
+                chains_by_day.setdefault(dt.date(), set()).add(slot)
+            else:
+                off_hours_snapshots += 1
+
+            opt_ages = (
+                pd.to_numeric(group["option_quote_age_seconds"], errors="coerce")
+                if "option_quote_age_seconds" in group.columns
+                else pd.Series(np.nan, index=group.index)
+            )
+            spot_ages = (
+                pd.to_numeric(group["spot_quote_age_seconds"], errors="coerce")
+                if "spot_quote_age_seconds" in group.columns
+                else pd.Series(np.nan, index=group.index)
+            )
+            missing_opt_time = int(opt_ages.isna().sum())
+            stale_opt = int((opt_ages > stale_threshold_seconds).sum())
+            spot_age_val = float(spot_ages.dropna().iloc[0]) if spot_ages.notna().any() else np.nan
+            snapshot_rows.append(
+                {
+                    "fetched_at": fetch_ts,
+                    "is_regular_session": regular,
+                    "option_rows": int(len(group)),
+                    "stale_option_rows": stale_opt,
+                    "missing_option_quote_time_rows": missing_opt_time,
+                    "max_option_quote_age_s": float(opt_ages.max()) if opt_ages.notna().any() else np.nan,
+                    "spot_quote_age_s": spot_age_val,
+                    "spot_quote_stale": bool(spot_age_val > stale_threshold_seconds) if np.isfinite(spot_age_val) else None,
+                    "spot_quote_time_missing": not np.isfinite(spot_age_val),
+                }
+            )
+
+    all_dates = sorted(bar_dates | chain_dates)
+    for day in all_dates:
+        expected_bars = len(_expected_session_slots(day, bar_interval_minutes))
+        expected_caps = len(_expected_session_slots(day, capture_interval_minutes))
+        got_bars = len(bars_by_day.get(day, set()))
+        got_caps = len(chains_by_day.get(day, set()))
+        session_rows.append(
+            {
+                "date": pd.Timestamp(day),
+                "expected_bars": expected_bars,
+                "captured_bars": got_bars,
+                "missing_bars": max(expected_bars - got_bars, 0),
+                "expected_chain_captures": expected_caps,
+                "captured_chain_slots": got_caps,
+                "missing_chain_captures": max(expected_caps - got_caps, 0),
+            }
+        )
+
+    by_session = pd.DataFrame(session_rows)
+    by_snapshot = pd.DataFrame(snapshot_rows)
+    summary = {
+        "sessions_audited": len(all_dates),
+        "total_missing_bars": int(by_session["missing_bars"].sum()) if not by_session.empty else 0,
+        "off_hours_bars": int(off_hours_bars),
+        "total_snapshots": int(len(by_snapshot)),
+        "off_hours_snapshots": int(off_hours_snapshots),
+        "total_missing_chain_captures": int(by_session["missing_chain_captures"].sum()) if not by_session.empty else 0,
+        "stale_option_rows": int(by_snapshot["stale_option_rows"].sum()) if not by_snapshot.empty else 0,
+        "missing_option_quote_time_rows": int(by_snapshot["missing_option_quote_time_rows"].sum()) if not by_snapshot.empty else 0,
+        "stale_spot_snapshots": int(sum(1 for x in by_snapshot["spot_quote_stale"] if x is True)) if not by_snapshot.empty else 0,
+        "missing_spot_quote_time_snapshots": int(by_snapshot["spot_quote_time_missing"].sum()) if not by_snapshot.empty else 0,
+        "stale_threshold_seconds": int(stale_threshold_seconds),
+    }
+    return {"summary": summary, "by_session": by_session, "by_snapshot": by_snapshot}
