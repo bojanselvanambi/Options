@@ -30,9 +30,14 @@ def _check_response(response: dict[str, Any], operation: str) -> None:
         fault = response.get("fault", {})
         message = fault.get("message", "Unknown Kotak API error") if isinstance(fault, dict) else str(fault)
         raise RuntimeError(f"Kotak {operation} failed: {_redact_keys(str(message))}")
-    if response.get("error") is True:
-        message = str(response.get("message", "Unknown Kotak API error")).strip()
-        raise RuntimeError(f"Kotak {operation} failed: {_redact_keys(message)}")
+    err = response.get("error")
+    if err:
+        detail = response.get("message") or (err if isinstance(err, str) else "Unknown Kotak API error")
+        raise RuntimeError(f"Kotak {operation} failed: {_redact_keys(str(detail).strip())}")
+    code = response.get("code")
+    if isinstance(code, int) and not isinstance(code, bool) and code >= 400:
+        detail = response.get("message") or f"HTTP {code}"
+        raise RuntimeError(f"Kotak {operation} failed (HTTP {code}): {_redact_keys(str(detail).strip())}")
 
 
 def _number(value: Any) -> float:
